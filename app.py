@@ -220,10 +220,10 @@ async def predict(request: Request):
             detail="ID perintah harus berupa angka"
         )
 
-    if id_perintah <= 0:
+    if id_perintah < 0:
         raise HTTPException(
             status_code=400,
-            detail="Foto wajib memiliki ID pekerjaan positif"
+            detail="ID perintah tidak boleh negatif"
         )
 
     print(
