@@ -283,8 +283,13 @@ async def predict(request: Request):
                         pts = np.round(p).astype(np.int32)
                         if cv2.contourArea(pts) >= MIN_LEAF_AREA_PX:
                             polygons.append(pts)
+
                 count = len(polygons)
-                                
+
+                # Abaikan deteksi tanpa daun (misal pot/tanah kosong)
+                if count == 0:
+                    continue
+
                 # Buat segmentasi untuk tanaman ini
                 foto_segmentasi = gambar_segmentasi(
                     crop,
