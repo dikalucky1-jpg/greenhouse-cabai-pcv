@@ -10,10 +10,16 @@ from ultralytics import YOLO
 
 app = FastAPI(title="Greenhouse Cabai - YOLO API")
 
-PLANT_CONF = 0.25
-LEAF_CONF = 0.25
+PLANT_CONF = 0.30
+PLANT_IOU = 0.45
+LEAF_CONF = 0.30
+LEAF_IOU = 0.50
 IMAGE_SIZE = 640
 CROP_MARGIN = 0.10
+MIN_BOX_WIDTH = 30
+MIN_BOX_HEIGHT = 30
+MIN_BOX_AREA_RATIO = 0.005  # minimal 0.5% dari luas gambar
+MIN_LEAF_AREA_PX = 80       # minimal luas masker poligon daun (px²)
 MAX_IMAGE_BYTES = 8 * 1024 * 1024
 
 
@@ -52,19 +58,22 @@ def gambar_segmentasi(crop_bgr, leaf_result):
         else leaf_result.masks.xy
     )
 
-    rng = np.random.default_rng(123)
-
-    # LANGKAH 1: Berikan warna pada daun
+    valid_polygons = []
     for polygon in polygons:
         if len(polygon) < 3:
             continue
-
         pts = np.round(polygon).astype(np.int32)
+        if cv2.contourArea(pts) < MIN_LEAF_AREA_PX:
+            continue
+        valid_polygons.append(pts)
 
+    rng = np.random.default_rng(123)
+
+    # LANGKAH 1: Berikan warna pada daun
+    for pts in valid_polygons:
         color = tuple(
             int(v) for v in rng.integers(60, 256, size=3)
         )
-
         cv2.fillPoly(overlay, [pts], color)
 
     # LANGKAH 2: Gabungkan warna transparan
@@ -75,11 +84,7 @@ def gambar_segmentasi(crop_bgr, leaf_result):
     )
 
     # LANGKAH 3: Gambar garis putih dan nomor merah
-    for idx, polygon in enumerate(polygons, start=1):
-        if len(polygon) < 3:
-            continue
-
-        pts = np.round(polygon).astype(np.int32)
+    for idx, pts in enumerate(valid_polygons, start=1):
 
         # Garis putih
         cv2.polylines(
@@ -110,7 +115,7 @@ def gambar_segmentasi(crop_bgr, leaf_result):
 @app.get("/")
 def home():
     return {
-        "service": "greenhouse-cabai-pcv",
+        "service": "greenhouse-cabai-pcv-2",
         "status": "online",
         "endpoint": "POST /predict",
         "versi": "APP_PY_TERBARU"
@@ -239,8 +244,9 @@ async def predict(request: Request):
     try:
         plant_model, leaf_model = load_models()
         height, width = image.shape[:2]
-        detection = plant_model.predict(source=image, conf=PLANT_CONF, imgsz=IMAGE_SIZE,
-                                        device="cpu", verbose=False)[0]
+        img_area = height * width
+        detection = plant_model.predict(source=image, conf=PLANT_CONF, iou=PLANT_IOU,
+                                        imgsz=IMAGE_SIZE, device="cpu", verbose=False)[0]
         plants = []
         
         # Satu gambar untuk seluruh tanaman
@@ -251,17 +257,32 @@ async def predict(request: Request):
                 x1, y1, x2, y2 = box.xyxy[0].cpu().numpy().astype(int)
                 x1, x2 = max(0, min(int(x1), width - 1)), max(0, min(int(x2), width))
                 y1, y2 = max(0, min(int(y1), height - 1)), max(0, min(int(y2), height))
-                if x2 <= x1 or y2 <= y1:
+                box_w = x2 - x1
+                box_h = y2 - y1
+                box_area_ratio = (box_w * box_h) / img_area if img_area > 0 else 0
+                if (
+                    box_w < MIN_BOX_WIDTH
+                    or box_h < MIN_BOX_HEIGHT
+                    or box_area_ratio < MIN_BOX_AREA_RATIO
+                ):
                     continue
                 mx, my = int((x2 - x1) * CROP_MARGIN), int((y2 - y1) * CROP_MARGIN)
                 crop = image[max(0, y1-my):min(height, y2+my),
                              max(0, x1-mx):min(width, x2+mx)].copy()
                 if crop.size == 0:
                     continue
-                leaf_result = leaf_model.predict(source=crop, conf=LEAF_CONF,
+
+                leaf_result = leaf_model.predict(source=crop, conf=LEAF_CONF, iou=LEAF_IOU,
                                                  imgsz=IMAGE_SIZE, retina_masks=True,
                                                  device="cpu", verbose=False)[0]
-                polygons = [] if leaf_result.masks is None else leaf_result.masks.xy
+                polygons = []
+                if leaf_result.masks is not None:
+                    for p in leaf_result.masks.xy:
+                        if len(p) < 3:
+                            continue
+                        pts = np.round(p).astype(np.int32)
+                        if cv2.contourArea(pts) >= MIN_LEAF_AREA_PX:
+                            polygons.append(pts)
                 count = len(polygons)
                                 
                 # Buat segmentasi untuk tanaman ini
@@ -283,7 +304,7 @@ async def predict(request: Request):
                 ] = foto_segmentasi
                 
                 plants.append({
-                    "tanaman_ke": idx,
+                    "tanaman_ke": len(plants) + 1,
                     "confidence_tanaman": round(float(box.conf[0].cpu()), 4),
                     "jumlah_daun": count,
                     "status": readiness_status(count),
@@ -388,8 +409,9 @@ async def predict(request: Request):
         ) from exc
 
     except Exception as exc:
+        print("ERROR DETAIL:", repr(exc), flush=True)
         raise HTTPException(
             status_code=500,
-            detail="Pemrosesan atau penyimpanan gagal. Periksa log Railway."
+            detail=f"Pemrosesan atau penyimpanan gagal: {exc}"
         ) from exc
 
