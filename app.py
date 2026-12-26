@@ -366,7 +366,7 @@ async def predict(request: Request):
         # Status awal penyimpanan
         penyimpanan = {
             "success": False,
-            "message": "Tanaman tidak terdeteksi"
+            "message": "Tidak ada objek tanaman, foto gagal diproses."
         }
 
         if len(plants) > 0:
